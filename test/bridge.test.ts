@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import type { Config } from '../src/config.js';
-import { CrossPointClient, md5Hex } from '../src/crosspoint/client.js';
+import { CrossPointApiError, CrossPointClient, md5Hex } from '../src/crosspoint/client.js';
 import type { CrossPointProgressItem } from '../src/crosspoint/types.js';
 import { BridgeStore } from '../src/state/store.js';
 import { BridgeFileSystem } from '../src/webdav/filesystem.js';
@@ -24,6 +24,7 @@ class MockCrossPointServer {
   readonly puts: RecordedPut[] = [];
   readonly requests: string[] = [];
   pageSize = 1;
+  failNextRequest: { status: number; body: string; pathPrefix?: string } | null = null;
 
   constructor(username: string, password: string) {
     this.expectedUser = username;
@@ -41,6 +42,17 @@ class MockCrossPointServer {
     ) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ code: 2001, message: 'Unauthorized' }));
+      return;
+    }
+
+    if (
+      this.failNextRequest &&
+      (!this.failNextRequest.pathPrefix || url.pathname.startsWith(this.failNextRequest.pathPrefix))
+    ) {
+      const failure = this.failNextRequest;
+      this.failNextRequest = null;
+      res.writeHead(failure.status, { 'Content-Type': 'application/json' });
+      res.end(failure.body);
       return;
     }
 
@@ -169,7 +181,12 @@ afterEach(async () => {
   }
 });
 
-async function setupHarness() {
+interface SetupHarnessOptions {
+  nodeEnv?: string;
+  onError?: (message: string, error?: unknown) => void;
+}
+
+async function setupHarness(options: SetupHarnessOptions = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-cp-bridge-'));
   const mockCp = new MockCrossPointServer('cp-user', 'cp-pass');
   const cpUrl = await mockCp.start();
@@ -209,12 +226,18 @@ async function setupHarness() {
     host: '127.0.0.1',
     dataDir,
     progressCacheTtlMs: 5000,
+    nodeEnv: options.nodeEnv ?? 'test',
   };
 
+  const fsErrorLogger = options.nodeEnv === 'development' ? options.onError : undefined;
   const store = new BridgeStore(dataDir);
   const crosspoint = CrossPointClient.fromConfig(config);
-  const fileSystem = new BridgeFileSystem(store, crosspoint);
-  const webdavHandle: BridgeServerHandle = createBridgeWebDAVServer({ config, fileSystem });
+  const fileSystem = new BridgeFileSystem(store, crosspoint, { onError: fsErrorLogger });
+  const webdavHandle: BridgeServerHandle = createBridgeWebDAVServer({
+    config,
+    fileSystem,
+    onError: options.onError,
+  });
   const { port } = await webdavHandle.start();
   const davUrl = `http://127.0.0.1:${port}`;
 
@@ -381,5 +404,84 @@ describe('MoonReader <-> CrossPoint WebDAV bridge', () => {
     );
     assert.equal(delAn.status, 200);
     assert.equal(fs.existsSync(diskPath), false);
+  });
+
+  it('logs WebDAV and CrossPoint errors when NODE_ENV is development', async () => {
+    const logged: Array<{ message: string; error: unknown }> = [];
+    const { davUrl, auth, mockCp } = await setupHarness({
+      nodeEnv: 'development',
+      onError: (message, error) => logged.push({ message, error }),
+    });
+
+    // 1. Unauthenticated request (401)
+    const unauth = await webdavRequest(davUrl, 'PROPFIND', '/Apps/Books/.Moon+/Cache', {
+      headers: { Depth: '1' },
+    });
+    assert.equal(unauth.status, 401);
+    assert.ok(logged.some((entry) => entry.message.includes('PROPFIND') && entry.message.includes('401')));
+
+    // 2. Malformed .po write (403 with Error object)
+    const badPut = await webdavRequest(davUrl, 'PUT', '/Bad.epub.po', {
+      auth,
+      body: 'not-valid-po',
+    });
+    assert.equal(badPut.status, 403);
+    assert.ok(
+      logged.some(
+        (entry) =>
+          entry.message.includes('PUT') &&
+          entry.message.includes('403') &&
+          entry.error instanceof Error
+      )
+    );
+
+    // 3. Upstream CrossPoint 500 error during GET (after warming progress list cache)
+    const propfind = await webdavRequest(davUrl, 'PROPFIND', '/Apps/Books/.Moon+/Cache', {
+      auth,
+      headers: { Depth: '1' },
+    });
+    assert.equal(propfind.status, 207);
+
+    mockCp.failNextRequest = {
+      status: 500,
+      body: JSON.stringify({ message: 'Upstream failure' }),
+      pathPrefix: '/syncs/progress/',
+    };
+    const failedGet = await webdavRequest(
+      davUrl,
+      'GET',
+      '/Apps/Books/.Moon+/Cache/Foundryside%20-%20Robert%20Jackson%20Bennett.epub.po',
+      { auth }
+    );
+    assert.equal(failedGet.status, 500);
+    assert.ok(
+      logged.some(
+        (entry) =>
+          entry.message.includes('GET') &&
+          entry.message.includes('500') &&
+          entry.error instanceof CrossPointApiError &&
+          entry.error.status === 500
+      )
+    );
+  });
+
+  it('does not invoke error logging when NODE_ENV is production', async () => {
+    const logged: Array<{ message: string; error: unknown }> = [];
+    const { davUrl, auth } = await setupHarness({
+      nodeEnv: 'production',
+      onError: (message, error) => logged.push({ message, error }),
+    });
+
+    const unauth = await webdavRequest(davUrl, 'PROPFIND', '/Apps/Books/.Moon+/Cache', {
+      headers: { Depth: '1' },
+    });
+    assert.equal(unauth.status, 401);
+
+    const badPut = await webdavRequest(davUrl, 'PUT', '/Bad.epub.po', {
+      auth,
+      body: 'not-valid-po',
+    });
+    assert.equal(badPut.status, 403);
+    assert.equal(logged.length, 0);
   });
 });

@@ -46,6 +46,7 @@ describe('loadConfig', () => {
     assert.equal(cfg.port, 1900);
     assert.equal(cfg.host, '0.0.0.0');
     assert.equal(cfg.progressCacheTtlMs, 5000);
+    assert.equal(cfg.nodeEnv, 'production');
   });
 
   it('gives explicit environment variables precedence over .env', () => {
@@ -77,6 +78,28 @@ describe('loadConfig', () => {
     assert.equal(cfg.webdavPassword, 'from-file-pass');
     assert.equal(cfg.crosspointUrl, 'https://custom.sync.local');
     assert.equal(cfg.port, 8085);
+  });
+
+  it('loads NODE_ENV from .env and gives explicit environment variables precedence', () => {
+    const dir = makeTempDir();
+    const envPath = path.join(dir, '.env');
+    fs.writeFileSync(
+      envPath,
+      [
+        'WEBDAV_USERNAME=davuser',
+        'WEBDAV_PASSWORD=davpass',
+        'CROSSPOINT_USERNAME=cpuser',
+        'CROSSPOINT_PASSWORD=cppass',
+        'NODE_ENV=development',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const fromFile = loadConfig({ env: {}, envPath });
+    assert.equal(fromFile.nodeEnv, 'development');
+
+    const fromEnv = loadConfig({ env: { NODE_ENV: 'production' }, envPath });
+    assert.equal(fromEnv.nodeEnv, 'production');
   });
 
   it('throws when required variables are missing', () => {

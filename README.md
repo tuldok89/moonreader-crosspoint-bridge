@@ -61,6 +61,7 @@ Settings are loaded from `.env` and `process.env`. **Explicit environment variab
 | `HOST` | No | `0.0.0.0` | Network interface to bind |
 | `DATA_DIR` | No | `./data` | Directory for `bridge-state.json` and local non-`.po` files (`DATA_DIR/files`) |
 | `PROGRESS_CACHE_TTL_MS` | No | `5000` | In-memory cache TTL (ms) for `GET /api/v1/progress` listings |
+| `NODE_ENV` | No | `production` | Runtime environment; enables detailed WebDAV/bridge error logs when set to `development` |
 
 ## Client Setup
 

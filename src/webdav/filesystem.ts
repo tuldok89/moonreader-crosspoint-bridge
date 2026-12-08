@@ -36,18 +36,28 @@ interface ResourceMeta {
   props: webdavTypes.IPropertyManager;
 }
 
+export interface BridgeFileSystemOptions {
+  onError?: (message: string, error: unknown) => void;
+}
+
 export class BridgeFileSystem extends webdav.FileSystem {
   private readonly store: BridgeStore;
   private readonly crosspoint: CrossPointClient;
+  private readonly onError?: (message: string, error: unknown) => void;
   private readonly resources = new Map<string, ResourceMeta>();
   private readonly pendingPoCreates = new Set<string>();
   private readonly getBufferCache = new WeakMap<IncomingMessage, Map<string, Buffer>>();
 
-  constructor(store: BridgeStore, crosspoint: CrossPointClient) {
+  constructor(
+    store: BridgeStore,
+    crosspoint: CrossPointClient,
+    options: BridgeFileSystemOptions = {}
+  ) {
     super(new BridgeSerializer());
     this.doNotSerialize();
     this.store = store;
     this.crosspoint = crosspoint;
+    this.onError = options.onError;
   }
 
   private getMeta(normalizedPath: string): ResourceMeta {
@@ -218,7 +228,10 @@ export class BridgeFileSystem extends webdav.FileSystem {
     const normalized = normalizeWebDavPath(davPath.toString());
     this.resolveType(normalized)
       .then((t) => callback(t !== null))
-      .catch(() => callback(false));
+      .catch((err: unknown) => {
+        this.onError?.(`_fastExistCheck failed for ${normalized}`, err);
+        callback(false);
+      });
   }
 
   protected override _type(
@@ -518,7 +531,12 @@ export class BridgeFileSystem extends webdav.FileSystem {
         }
         callback(undefined, fs.createReadStream(localFile));
       })
-      .catch(() => callback(webdav.Errors.ResourceNotFound));
+      .catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+          this.onError?.(`_openReadStream stat failed for ${normalized}`, err);
+        }
+        callback(webdav.Errors.ResourceNotFound);
+      });
   }
 
   protected override _openWriteStream(

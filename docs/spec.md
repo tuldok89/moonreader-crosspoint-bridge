@@ -111,6 +111,7 @@ Configuration values are loaded at startup from a `.env` file in the current wor
 | `HOST` | No | `0.0.0.0` | Network interface / hostname bound by the WebDAV server. |
 | `DATA_DIR` | No | `./data` | Root directory for `bridge-state.json` and local `files/` storage. |
 | `PROGRESS_CACHE_TTL_MS` | No | `5000` | In-memory cache TTL (in milliseconds) for `GET /api/v1/progress` listings (`0` disables caching). |
+| `NODE_ENV` | No | `production` | Runtime environment (`development` enables detailed WebDAV and filesystem error logs on `stderr`). |
 
 ---
 
@@ -322,6 +323,7 @@ where `<id>` uses `moonId` if strictly numeric (`/^\d+$/`) or `'0'` otherwise, a
   ```text
   [webdav] <METHOD> <URL> -> <STATUS>
   ```
+- **Development Error Logging:** When `NODE_ENV` is `development`, failed WebDAV requests (status `>= 400`, `setCodeFromError` errors, and HTTP server/client errors) and unexpected `BridgeFileSystem` errors are logged to `stderr` via `console.error` with the `[webdav:error]` prefix.
 
 ---
 

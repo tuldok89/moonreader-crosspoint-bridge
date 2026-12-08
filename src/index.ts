@@ -6,14 +6,26 @@ import { createBridgeWebDAVServer } from './webdav/server.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  const onError =
+    config.nodeEnv === 'development'
+      ? (message: string, error?: unknown) => {
+          if (error !== undefined) {
+            console.error(`[webdav:error] ${message}`, error);
+          } else {
+            console.error(`[webdav:error] ${message}`);
+          }
+        }
+      : undefined;
+
   const store = new BridgeStore(config.dataDir);
   const crosspoint = CrossPointClient.fromConfig(config);
-  const fileSystem = new BridgeFileSystem(store, crosspoint);
+  const fileSystem = new BridgeFileSystem(store, crosspoint, { onError });
 
   const webdavHandle = createBridgeWebDAVServer({
     config,
     fileSystem,
     onLog: (line) => console.log(`[webdav] ${line}`),
+    onError,
   });
 
   const { port, host } = await webdavHandle.start();

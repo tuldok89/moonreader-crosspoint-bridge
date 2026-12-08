@@ -14,6 +14,7 @@ export interface Config {
   host: string;
   dataDir: string;
   progressCacheTtlMs: number;
+  nodeEnv: string;
 }
 
 export interface LoadConfigOptions {
@@ -87,6 +88,7 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
     0,
     Number.MAX_SAFE_INTEGER
   );
+  const nodeEnv = merged.NODE_ENV?.trim() || 'production';
 
   return {
     webdavUsername: merged.WEBDAV_USERNAME!,
@@ -100,5 +102,6 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
     host,
     dataDir,
     progressCacheTtlMs,
+    nodeEnv,
   };
 }
