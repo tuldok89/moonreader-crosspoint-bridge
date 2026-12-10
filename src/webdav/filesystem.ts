@@ -37,12 +37,14 @@ interface ResourceMeta {
 }
 
 export interface BridgeFileSystemOptions {
+  defaultUserId: number;
   onError?: (message: string, error: unknown) => void;
 }
 
 export class BridgeFileSystem extends webdav.FileSystem {
   private readonly store: BridgeStore;
   private readonly crosspoint: CrossPointClient;
+  private readonly defaultUserId: number;
   private readonly onError?: (message: string, error: unknown) => void;
   private readonly resources = new Map<string, ResourceMeta>();
   private readonly pendingPoCreates = new Set<string>();
@@ -51,23 +53,33 @@ export class BridgeFileSystem extends webdav.FileSystem {
   constructor(
     store: BridgeStore,
     crosspoint: CrossPointClient,
-    options: BridgeFileSystemOptions = {}
+    options: BridgeFileSystemOptions
   ) {
     super(new BridgeSerializer());
     this.doNotSerialize();
     this.store = store;
     this.crosspoint = crosspoint;
+    this.defaultUserId = options.defaultUserId;
     this.onError = options.onError;
   }
 
-  private getMeta(normalizedPath: string): ResourceMeta {
-    let meta = this.resources.get(normalizedPath);
+  private resolveUserId(_ctx?: webdavTypes.RequestContext): number {
+    return this.defaultUserId;
+  }
+
+  private resourceKey(userId: number, normalizedPath: string): string {
+    return `${userId}:${normalizedPath}`;
+  }
+
+  private getMeta(userId: number, normalizedPath: string): ResourceMeta {
+    const key = this.resourceKey(userId, normalizedPath);
+    let meta = this.resources.get(key);
     if (!meta) {
       meta = {
         locks: new webdav.LocalLockManager(),
         props: new webdav.LocalPropertyManager(),
       };
-      this.resources.set(normalizedPath, meta);
+      this.resources.set(key, meta);
     }
     return meta;
   }
@@ -82,8 +94,8 @@ export class BridgeFileSystem extends webdav.FileSystem {
     return httpCtx.request;
   }
 
-  private async statLocal(webdavPath: string): Promise<fs.Stats | null> {
-    const localPath = this.store.resolveLocalFilePath(webdavPath);
+  private async statLocal(userId: number, webdavPath: string): Promise<fs.Stats | null> {
+    const localPath = this.store.resolveLocalFilePath(userId, webdavPath);
     try {
       return await fs.promises.stat(localPath);
     } catch (err) {
@@ -96,38 +108,41 @@ export class BridgeFileSystem extends webdav.FileSystem {
   }
 
   private async findMatchedProgressItem(
+    userId: number,
     poBasename: string
   ): Promise<{ document: string; item: CrossPointProgressItem } | null> {
     const items = await this.crosspoint.listAllProgress();
-    const document = this.store.resolveDocumentForPo(poBasename, items);
+    const document = this.store.resolveDocumentForPo(userId, poBasename, items);
     if (!document) return null;
     const item = items.find((i) => i.document === document);
     if (!item) return null;
     return { document, item };
   }
 
-  private renderPoFromItem(document: string, item: CrossPointProgressItem): Buffer {
+  private renderPoFromItem(userId: number, document: string, item: CrossPointProgressItem): Buffer {
     const poText = crossPointToPo({
       progress: item.progress,
       percentage: item.percentage,
-      moonId: this.store.getMoonId(document),
+      moonId: this.store.getMoonId(userId, document),
     });
     return Buffer.from(poText, 'utf8');
   }
 
   private async renderPoForGetRequest(
     ctx: webdavTypes.RequestContext,
+    userId: number,
     normalizedPath: string
   ): Promise<Buffer | null> {
+    const cacheKey = this.resourceKey(userId, normalizedPath);
     const req = this.incomingRequest(ctx);
     if (req) {
-      const cached = this.getBufferCache.get(req)?.get(normalizedPath);
+      const cached = this.getBufferCache.get(req)?.get(cacheKey);
       if (cached) return cached;
     }
 
     const basename = path.posix.basename(normalizedPath);
     const items = await this.crosspoint.listAllProgress();
-    const document = this.store.resolveDocumentForPo(basename, items);
+    const document = this.store.resolveDocumentForPo(userId, basename, items);
     if (!document) return null;
 
     const progress = await this.crosspoint.getProgress(document);
@@ -136,7 +151,7 @@ export class BridgeFileSystem extends webdav.FileSystem {
     const poText = crossPointToPo({
       progress: progress.progress,
       percentage: progress.percentage,
-      moonId: this.store.getMoonId(document),
+      moonId: this.store.getMoonId(userId, document),
     });
     const buffer = Buffer.from(poText, 'utf8');
 
@@ -146,42 +161,45 @@ export class BridgeFileSystem extends webdav.FileSystem {
         byPath = new Map();
         this.getBufferCache.set(req, byPath);
       }
-      byPath.set(normalizedPath, buffer);
+      byPath.set(cacheKey, buffer);
     }
 
     return buffer;
   }
 
-  private async resolveType(normalizedPath: string): Promise<webdavTypes.ResourceType | null> {
-    if (this.pendingPoCreates.has(normalizedPath)) {
+  private async resolveType(
+    userId: number,
+    normalizedPath: string
+  ): Promise<webdavTypes.ResourceType | null> {
+    if (this.pendingPoCreates.has(this.resourceKey(userId, normalizedPath))) {
       return webdav.ResourceType.File;
     }
 
     if (isPoPath(normalizedPath)) {
       const parentDir = normalizeWebDavPath(path.posix.dirname(normalizedPath));
       const parentExists =
-        this.store.isVirtualDirectory(parentDir) ||
-        Boolean((await this.statLocal(parentDir))?.isDirectory());
+        this.store.isVirtualDirectory(userId, parentDir) ||
+        Boolean((await this.statLocal(userId, parentDir))?.isDirectory());
       if (!parentExists) {
         return null;
       }
 
       const basename = path.posix.basename(normalizedPath);
-      const matched = await this.findMatchedProgressItem(basename);
+      const matched = await this.findMatchedProgressItem(userId, basename);
       if (matched) {
         return webdav.ResourceType.File;
       }
-      if (this.store.resolveDocumentForPo(basename, []) !== null) {
+      if (this.store.resolveDocumentForPo(userId, basename, []) !== null) {
         return webdav.ResourceType.File;
       }
       return null;
     }
 
-    const st = await this.statLocal(normalizedPath);
+    const st = await this.statLocal(userId, normalizedPath);
     if (st) {
       return st.isDirectory() ? webdav.ResourceType.Directory : webdav.ResourceType.File;
     }
-    if (this.store.isVirtualDirectory(normalizedPath)) {
+    if (this.store.isVirtualDirectory(userId, normalizedPath)) {
       return webdav.ResourceType.Directory;
     }
     return null;
@@ -221,12 +239,13 @@ export class BridgeFileSystem extends webdav.FileSystem {
   }
 
   protected override _fastExistCheck(
-    _ctx: webdavTypes.RequestContext,
+    ctx: webdavTypes.RequestContext,
     davPath: webdavTypes.Path,
     callback: (exists: boolean) => void
   ): void {
+    const userId = this.resolveUserId(ctx);
     const normalized = normalizeWebDavPath(davPath.toString());
-    this.resolveType(normalized)
+    this.resolveType(userId, normalized)
       .then((t) => callback(t !== null))
       .catch((err: unknown) => {
         this.onError?.(`_fastExistCheck failed for ${normalized}`, err);
@@ -236,11 +255,12 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _type(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.TypeInfo,
+    ctx: webdavTypes.TypeInfo,
     callback: webdavTypes.ReturnCallback<webdavTypes.ResourceType>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
-    this.resolveType(normalized)
+    this.resolveType(userId, normalized)
       .then((t) => {
         if (!t) {
           callback(webdav.Errors.ResourceNotFound);
@@ -253,14 +273,15 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _readDir(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.ReadDirInfo,
+    ctx: webdavTypes.ReadDirInfo,
     callback: webdavTypes.ReturnCallback<string[] | webdavTypes.Path[]>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
     (async () => {
       const entries = new Set<string>();
 
-      const localDir = this.store.resolveLocalFilePath(normalized);
+      const localDir = this.store.resolveLocalFilePath(userId, normalized);
       try {
         const diskEntries = await fs.promises.readdir(localDir);
         for (const name of diskEntries) {
@@ -273,14 +294,14 @@ export class BridgeFileSystem extends webdav.FileSystem {
         }
       }
 
-      for (const childDir of this.store.virtualChildDirs(normalized)) {
+      for (const childDir of this.store.virtualChildDirs(userId, normalized)) {
         entries.add(childDir);
       }
 
-      if (this.store.isPoDirectory(normalized)) {
+      if (this.store.isPoDirectory(userId, normalized)) {
         const items = await this.crosspoint.listAllProgress();
         for (const item of items) {
-          entries.add(this.store.poFilenameForItem(item));
+          entries.add(this.store.poFilenameForItem(userId, item));
         }
       }
 
@@ -295,8 +316,9 @@ export class BridgeFileSystem extends webdav.FileSystem {
     ctx: webdavTypes.SizeInfo,
     callback: webdavTypes.ReturnCallback<number>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
-    if (this.pendingPoCreates.has(normalized)) {
+    if (this.pendingPoCreates.has(this.resourceKey(userId, normalized))) {
       callback(undefined, 0);
       return;
     }
@@ -305,28 +327,28 @@ export class BridgeFileSystem extends webdav.FileSystem {
       (async () => {
         const method = this.requestMethod(ctx.context);
         if (method === 'GET' || method === 'HEAD') {
-          const buf = await this.renderPoForGetRequest(ctx.context, normalized);
+          const buf = await this.renderPoForGetRequest(ctx.context, userId, normalized);
           if (!buf) {
             throw webdav.Errors.ResourceNotFound;
           }
           return buf.length;
         }
 
-        const matched = await this.findMatchedProgressItem(path.posix.basename(normalized));
+        const matched = await this.findMatchedProgressItem(userId, path.posix.basename(normalized));
         if (!matched) {
           throw webdav.Errors.ResourceNotFound;
         }
-        return this.renderPoFromItem(matched.document, matched.item).length;
+        return this.renderPoFromItem(userId, matched.document, matched.item).length;
       })()
         .then((size) => callback(undefined, size))
         .catch((err: Error) => callback(err));
       return;
     }
 
-    this.statLocal(normalized)
+    this.statLocal(userId, normalized)
       .then((st) => {
         if (!st) {
-          if (this.store.isVirtualDirectory(normalized)) {
+          if (this.store.isVirtualDirectory(userId, normalized)) {
             callback(undefined, 0);
             return;
           }
@@ -340,19 +362,21 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _lastModifiedDate(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.LastModifiedDateInfo,
+    ctx: webdavTypes.LastModifiedDateInfo,
     callback: webdavTypes.ReturnCallback<number>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
     if (isPoPath(normalized)) {
-      this.findMatchedProgressItem(path.posix.basename(normalized))
+      this.findMatchedProgressItem(userId, path.posix.basename(normalized))
         .then((matched) => {
           if (matched) {
             callback(undefined, matched.item.timestamp * 1000);
             return;
           }
           const rec = this.store.getBookRecord(
-            this.store.resolveDocumentForPo(path.posix.basename(normalized), []) ?? ''
+            userId,
+            this.store.resolveDocumentForPo(userId, path.posix.basename(normalized), []) ?? ''
           );
           if (rec) {
             callback(undefined, rec.updatedAt * 1000);
@@ -364,13 +388,13 @@ export class BridgeFileSystem extends webdav.FileSystem {
       return;
     }
 
-    this.statLocal(normalized)
+    this.statLocal(userId, normalized)
       .then((st) => {
         if (st) {
           callback(undefined, st.mtimeMs);
           return;
         }
-        if (this.store.isVirtualDirectory(normalized)) {
+        if (this.store.isVirtualDirectory(userId, normalized)) {
           callback(undefined, Date.now());
           return;
         }
@@ -381,12 +405,13 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _etag(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.ETagInfo,
+    ctx: webdavTypes.ETagInfo,
     callback: webdavTypes.ReturnCallback<string>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
     if (isPoPath(normalized)) {
-      this.findMatchedProgressItem(path.posix.basename(normalized))
+      this.findMatchedProgressItem(userId, path.posix.basename(normalized))
         .then((matched) => {
           if (!matched) {
             callback(webdav.Errors.ResourceNotFound);
@@ -400,13 +425,13 @@ export class BridgeFileSystem extends webdav.FileSystem {
       return;
     }
 
-    this.statLocal(normalized)
+    this.statLocal(userId, normalized)
       .then((st) => {
         if (st) {
           callback(undefined, `"${md5Hex(`${st.mtimeMs}:${st.size}`)}"`);
           return;
         }
-        if (this.store.isVirtualDirectory(normalized)) {
+        if (this.store.isVirtualDirectory(userId, normalized)) {
           callback(undefined, `"${md5Hex(normalized)}"`);
           return;
         }
@@ -433,9 +458,10 @@ export class BridgeFileSystem extends webdav.FileSystem {
     ctx: webdavTypes.CreateInfo,
     callback: webdavTypes.SimpleCallback
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
     if (ctx.type.isDirectory) {
-      const localDir = this.store.resolveLocalFilePath(normalized);
+      const localDir = this.store.resolveLocalFilePath(userId, normalized);
       fs.promises
         .mkdir(localDir, { recursive: true })
         .then(() => callback(undefined))
@@ -444,12 +470,12 @@ export class BridgeFileSystem extends webdav.FileSystem {
     }
 
     if (isPoPath(normalized)) {
-      this.pendingPoCreates.add(normalized);
+      this.pendingPoCreates.add(this.resourceKey(userId, normalized));
       callback(undefined);
       return;
     }
 
-    const localFile = this.store.resolveLocalFilePath(normalized);
+    const localFile = this.store.resolveLocalFilePath(userId, normalized);
     fs.promises
       .mkdir(path.dirname(localFile), { recursive: true })
       .then(() => fs.promises.writeFile(localFile, Buffer.alloc(0), { flag: 'wx' }))
@@ -468,21 +494,23 @@ export class BridgeFileSystem extends webdav.FileSystem {
     ctx: webdavTypes.DeleteInfo,
     callback: webdavTypes.SimpleCallback
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
-    this.pendingPoCreates.delete(normalized);
+    const key = this.resourceKey(userId, normalized);
+    this.pendingPoCreates.delete(key);
 
     if (isPoPath(normalized)) {
-      this.store.removeBookByPoFilename(path.posix.basename(normalized));
-      this.resources.delete(normalized);
+      this.store.removeBookByPoFilename(userId, path.posix.basename(normalized));
+      this.resources.delete(key);
       callback(undefined);
       return;
     }
 
-    const localTarget = this.store.resolveLocalFilePath(normalized);
-    this.statLocal(normalized)
+    const localTarget = this.store.resolveLocalFilePath(userId, normalized);
+    this.statLocal(userId, normalized)
       .then(async (st) => {
         if (!st) {
-          if (this.store.isVirtualDirectory(normalized)) {
+          if (this.store.isVirtualDirectory(userId, normalized)) {
             throw webdav.Errors.InvalidOperation;
           }
           throw webdav.Errors.ResourceNotFound;
@@ -496,7 +524,7 @@ export class BridgeFileSystem extends webdav.FileSystem {
         } else {
           await fs.promises.unlink(localTarget);
         }
-        this.resources.delete(normalized);
+        this.resources.delete(key);
       })
       .then(() => callback(undefined))
       .catch((err: Error) => callback(err));
@@ -507,9 +535,10 @@ export class BridgeFileSystem extends webdav.FileSystem {
     ctx: webdavTypes.OpenReadStreamInfo,
     callback: webdavTypes.ReturnCallback<Readable>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
     if (isPoPath(normalized)) {
-      this.renderPoForGetRequest(ctx.context, normalized)
+      this.renderPoForGetRequest(ctx.context, userId, normalized)
         .then((buf) => {
           if (!buf) {
             callback(webdav.Errors.ResourceNotFound);
@@ -521,7 +550,7 @@ export class BridgeFileSystem extends webdav.FileSystem {
       return;
     }
 
-    const localFile = this.store.resolveLocalFilePath(normalized);
+    const localFile = this.store.resolveLocalFilePath(userId, normalized);
     fs.promises
       .stat(localFile)
       .then((st) => {
@@ -541,9 +570,10 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _openWriteStream(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.OpenWriteStreamInfo,
+    ctx: webdavTypes.OpenWriteStreamInfo,
     callback: webdavTypes.ReturnCallback<Writable>
   ): void {
+    const userId = this.resolveUserId(ctx.context);
     const normalized = normalizeWebDavPath(davPath.toString());
 
     if (isPoPath(normalized)) {
@@ -554,12 +584,12 @@ export class BridgeFileSystem extends webdav.FileSystem {
           next();
         },
         final: (next) => {
-          this.handlePoWrite(normalized, Buffer.concat(chunks).toString('utf8'))
+          this.handlePoWrite(userId, normalized, Buffer.concat(chunks).toString('utf8'))
             .then(() => next())
             .catch((err: Error) => next(err));
         },
         destroy: (err, next) => {
-          this.pendingPoCreates.delete(normalized);
+          this.pendingPoCreates.delete(this.resourceKey(userId, normalized));
           next(err);
         },
       });
@@ -567,7 +597,7 @@ export class BridgeFileSystem extends webdav.FileSystem {
       return;
     }
 
-    const localFile = this.store.resolveLocalFilePath(normalized);
+    const localFile = this.store.resolveLocalFilePath(userId, normalized);
     fs.promises
       .mkdir(path.dirname(localFile), { recursive: true })
       .then(() => {
@@ -577,8 +607,12 @@ export class BridgeFileSystem extends webdav.FileSystem {
       .catch((err: Error) => callback(err));
   }
 
-  private async handlePoWrite(normalizedPath: string, rawContent: string): Promise<void> {
-    this.pendingPoCreates.delete(normalizedPath);
+  private async handlePoWrite(
+    userId: number,
+    normalizedPath: string,
+    rawContent: string
+  ): Promise<void> {
+    this.pendingPoCreates.delete(this.resourceKey(userId, normalizedPath));
 
     const parsed = parsePo(rawContent);
     if (!parsed) {
@@ -586,15 +620,18 @@ export class BridgeFileSystem extends webdav.FileSystem {
     }
 
     const parentDir = normalizeWebDavPath(path.posix.dirname(normalizedPath));
-    this.store.recordPoDir(parentDir);
-    await fs.promises.mkdir(this.store.resolveLocalFilePath(parentDir), { recursive: true });
+    this.store.recordPoDir(userId, parentDir);
+    await fs.promises.mkdir(this.store.resolveLocalFilePath(userId, parentDir), {
+      recursive: true,
+    });
 
     const basename = path.posix.basename(normalizedPath);
     const parsedName = parsePoFilename(basename);
 
     const items = await this.crosspoint.listAllProgress();
     const document =
-      this.store.resolveDocumentForPo(basename, items) ?? this.store.fallbackDocumentId(basename);
+      this.store.resolveDocumentForPo(userId, basename, items) ??
+      this.store.fallbackDocumentId(basename);
 
     const result = await this.crosspoint.putProgress({
       document,
@@ -607,7 +644,7 @@ export class BridgeFileSystem extends webdav.FileSystem {
       },
     });
 
-    this.store.recordBook({
+    this.store.recordBook(userId, {
       document,
       poFilename: basename,
       moonId: parsed.id,
@@ -619,17 +656,19 @@ export class BridgeFileSystem extends webdav.FileSystem {
 
   protected override _lockManager(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.LockManagerInfo,
+    ctx: webdavTypes.LockManagerInfo,
     callback: webdavTypes.ReturnCallback<webdavTypes.ILockManager>
   ): void {
-    callback(undefined, this.getMeta(normalizeWebDavPath(davPath.toString())).locks);
+    const userId = this.resolveUserId(ctx.context);
+    callback(undefined, this.getMeta(userId, normalizeWebDavPath(davPath.toString())).locks);
   }
 
   protected override _propertyManager(
     davPath: webdavTypes.Path,
-    _ctx: webdavTypes.PropertyManagerInfo,
+    ctx: webdavTypes.PropertyManagerInfo,
     callback: webdavTypes.ReturnCallback<webdavTypes.IPropertyManager>
   ): void {
-    callback(undefined, this.getMeta(normalizeWebDavPath(davPath.toString())).props);
+    const userId = this.resolveUserId(ctx.context);
+    callback(undefined, this.getMeta(userId, normalizeWebDavPath(davPath.toString())).props);
   }
 }

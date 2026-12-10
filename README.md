@@ -8,22 +8,24 @@ The server exposes an authenticated WebDAV v2 endpoint using [`webdav-server`](h
 
 - **`PROPFIND`** on `/.Moon+/Cache`, `/Apps/Books/.Moon+/Cache`, or any directory where Moon+ has previously written `.po` files queries CrossPoint's paginated `GET /api/v1/progress` endpoint and lists synced books as `.po` files.
 - **`GET`** on any `*.po` file fetches `GET /syncs/progress/{document}` from CrossPoint and formats the Moon+ position string (`<id>*<chapter>@0#<char_offset>:<percent>%`).
-- **`PUT`** on any `*.po` path (auto-creating missing intermediate directories) parses the Moon+ `.po` payload, remembers Moon+'s install `<id>` prefix and path in `DATA_DIR/bridge-state.json`, and pushes the update to CrossPoint via `PUT /syncs/progress` with `moonreader:<chapter>@<n>#<char_offset>`, normalized `percentage` (`0`–`1`), and parsed book `metadata`.
-- **Non-`.po` files** (such as `.an` annotations and directories) are stored locally under `DATA_DIR/files` without touching CrossPoint.
+- **`PUT`** on any `*.po` path (auto-creating missing intermediate directories) parses the Moon+ `.po` payload, remembers Moon+'s install `<id>` prefix and path in `DATA_DIR/bridge.db` (SQLite), and pushes the update to CrossPoint via `PUT /syncs/progress` with `moonreader:<chapter>@<n>#<char_offset>`, normalized `percentage` (`0`–`1`), and parsed book `metadata`.
+- **Non-`.po` files** (such as `.an` annotations and directories) are stored locally per user under `DATA_DIR/files/<user_id>` without touching CrossPoint.
 
 ### Document Matching
 
 Because there is no local EPUB folder to compute binary `partialMD5` hashes from, the bridge resolves a `.po` filename to a CrossPoint `document` ID in this order:
 
-1. Previously recorded `.po` filename in `DATA_DIR/bridge-state.json`.
+1. Previously recorded `.po` filename for the user in `DATA_DIR/bridge.db` (`books` table).
 2. Exact filename or normalized title (`titleKey`) match against CrossPoint's `GET /api/v1/progress` metadata (reusing CrossPoint's existing `document` hash regardless of whether CrossPoint used binary or filename hashing).
 3. Fallback to `md5(<book filename without .po>)` (matching CrossPoint/KOReader's filename-hashing mode) when the book is not yet present on CrossPoint.
+
+> **Legacy migration:** If an existing `DATA_DIR/bridge-state.json` or flat `DATA_DIR/files/` directory is present on startup, it is automatically imported once into `DATA_DIR/bridge.db` and `DATA_DIR/files/<user_id>/` for the configured default user, and `bridge-state.json` is renamed to `bridge-state.json.migrated`.
 
 ## Quick Start
 
 ### Prerequisites
 
-- Node.js (v22+ with built-in `fetch`; developed on Node v26)
+- Node.js (v22.13+ with built-in `fetch` and `node:sqlite`; developed on Node v26)
 - npm
 
 ### Install & Configure
@@ -59,7 +61,7 @@ Settings are loaded from `.env` and `process.env`. **Explicit environment variab
 | `CROSSPOINT_DEVICE_ID` | No | `moonreader-crosspoint-bridge` | `device_id` sent in `PUT /syncs/progress` |
 | `PORT` | No | `1900` | WebDAV HTTP listening port |
 | `HOST` | No | `0.0.0.0` | Network interface to bind |
-| `DATA_DIR` | No | `./data` | Directory for `bridge-state.json` and local non-`.po` files (`DATA_DIR/files`) |
+| `DATA_DIR` | No | `./data` | Directory for `bridge.db` (SQLite) and per-user non-`.po` files (`DATA_DIR/files/<user_id>`) |
 | `PROGRESS_CACHE_TTL_MS` | No | `5000` | In-memory cache TTL (ms) for `GET /api/v1/progress` listings |
 | `NODE_ENV` | No | `production` | Runtime environment; enables detailed WebDAV/bridge error logs when set to `development` |
 

@@ -29,7 +29,7 @@ The key words `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, and `MAY` in this docu
 
 ### Runtime & Core Packages
 
-- **Runtime:** Node.js v22+ (using the built-in `fetch` API and `node:crypto` / `node:fs` / `node:path`).
+- **Runtime:** Node.js v22.13+ (using built-in `fetch`, `node:sqlite`, `node:crypto`, `node:fs`, and `node:path`).
 - **WebDAV Engine:** [`webdav-server`](https://www.npmjs.com/package/webdav-server) (`v2` API).
 - **Configuration Loader:** `dotenv`.
 
@@ -37,14 +37,14 @@ The key words `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, and `MAY` in this docu
 
 | Module | Symbol / File | Responsibility |
 | --- | --- | --- |
-| Entrypoint | `src/index.ts` | Loads configuration, wires dependencies, starts the HTTP/WebDAV server, and handles `SIGINT` / `SIGTERM` shutdown. |
+| Entrypoint | `src/index.ts` | Loads configuration, bootstraps default user & legacy migration, wires dependencies, starts the HTTP/WebDAV server, and handles `SIGINT` / `SIGTERM` shutdown. |
 | Configuration | `loadConfig` (`src/config.ts`) | Merges `.env` and `process.env`, enforces precedence, validates types and ranges. |
 | WebDAV Server | `createBridgeWebDAVServer` (`src/webdav/server.ts`) | Configures HTTP Basic Auth, root path privileges, request depth limits, and request logging. |
-| Virtual Filesystem | `BridgeFileSystem` (`src/webdav/filesystem.ts`) | Routes WebDAV operations on `.po` files to CrossPoint Sync and non-`.po` resources to `DATA_DIR/files`. |
+| Virtual Filesystem | `BridgeFileSystem` (`src/webdav/filesystem.ts`) | Routes WebDAV operations on `.po` files to CrossPoint Sync and non-`.po` resources to `DATA_DIR/files/<user_id>`. |
 | CrossPoint Client | `CrossPointClient` (`src/crosspoint/client.ts`) | Authenticates and communicates with CrossPoint Sync endpoints, including paginated listing cache and invalidation. |
 | `.po` Codec | `src/moonreader/po.ts` | Parses and formats `.po` payloads, decodes HTML entities, and extracts normalized title keys and metadata. |
 | Position Mapper | `src/moonreader/position.ts` | Translates between Moon+ `.po` coordinates and CrossPoint/KOSync progress strings. |
-| State Store | `BridgeStore` (`src/state/store.ts`) | Persists book records and discovered `.po` directories in `DATA_DIR/bridge-state.json` and guards local file paths. |
+| State Store | `BridgeStore` (`src/state/store.ts`, `src/state/schema.ts`) | Persists multi-user `users`, `books`, and `po_dirs` records in SQLite (`DATA_DIR/bridge.db`) and guards per-user local file paths. |
 
 ### Request Flow
 
@@ -52,7 +52,7 @@ The key words `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, and `MAY` in this docu
 sequenceDiagram
     participant Moon as "Moon+ Reader Pro"
     participant DAV as "WebDAV Server + BridgeFileSystem"
-    participant Store as "BridgeStore (bridge-state.json)"
+    participant Store as "BridgeStore (bridge.db)"
     participant CP as "CrossPoint Sync API"
 
     Note over Moon,CP: Directory Listing (PROPFIND)
@@ -109,7 +109,7 @@ Configuration values are loaded at startup from a `.env` file in the current wor
 | `CROSSPOINT_DEVICE_ID` | No | `moonreader-crosspoint-bridge` | Device identifier sent in `PUT /syncs/progress` payloads. |
 | `PORT` | No | `1900` | TCP port on which the WebDAV HTTP server listens. |
 | `HOST` | No | `0.0.0.0` | Network interface / hostname bound by the WebDAV server. |
-| `DATA_DIR` | No | `./data` | Root directory for `bridge-state.json` and local `files/` storage. |
+| `DATA_DIR` | No | `./data` | Root directory for `bridge.db` (SQLite) and per-user `files/<user_id>/` storage. |
 | `PROGRESS_CACHE_TTL_MS` | No | `5000` | In-memory cache TTL (in milliseconds) for `GET /api/v1/progress` listings (`0` disables caching). |
 | `NODE_ENV` | No | `production` | Runtime environment (`development` enables detailed WebDAV and filesystem error logs on `stderr`). |
 
@@ -137,7 +137,7 @@ The client also exposes `checkAuth()`, which issues `GET /users/auth` with these
 
 ### Path Traversal Protection
 
-When resolving any WebDAV path to local disk under `DATA_DIR/files`, `BridgeStore.resolveLocalFilePath()` MUST normalize separators, reject any `.` or `..` path segments, and verify that the resolved absolute path remains strictly inside `DATA_DIR/files`.
+When resolving any WebDAV path to local disk under `DATA_DIR/files/<user_id>`, `BridgeStore.resolveLocalFilePath(userId, webdavPath)` MUST validate `userId` as a positive integer, normalize separators, reject any `.` or `..` path segments, and verify that the resolved absolute path remains strictly inside `DATA_DIR/files/<user_id>`.
 
 ### Transport Security
 
@@ -155,25 +155,25 @@ The server listens over plain HTTP (`http://`). Deployments reachable outside a 
 | `PROPFIND` | Virtual ancestor directory | None (or disk stat) | Exposes child virtual directories and any local files/directories. |
 | `GET` / `HEAD` | `*.po` file | `GET /syncs/progress/{document}` | Resolves `document` ID, fetches KOSync progress, and renders `.po` text. |
 | `PUT` | `*.po` file | `PUT /syncs/progress` | Auto-creates intermediate directories, validates `PO_RE`, pushes KOSync update, and persists state. |
-| `MKCOL` / `PUT` / `GET` | Non-`.po` file or dir | None | Stored and served locally under `DATA_DIR/files`. |
-| `DELETE` | `*.po` file | None | Removes local `bridge-state.json` entry; does not modify CrossPoint Sync. |
-| `DELETE` | Non-`.po` file or dir | None | Deletes local resource under `DATA_DIR/files` (rejects virtual-only directories). |
+| `MKCOL` / `PUT` / `GET` | Non-`.po` file or dir | None | Stored and served locally under `DATA_DIR/files/<user_id>`. |
+| `DELETE` | `*.po` file | None | Removes user's `books` entry from `bridge.db`; does not modify CrossPoint Sync. |
+| `DELETE` | Non-`.po` file or dir | None | Deletes local resource under `DATA_DIR/files/<user_id>` (rejects virtual-only directories). |
 
 ### Virtual Directory Model
 
-- The bridge treats `/Apps/Books/.Moon+/Cache` and `/.Moon+/Cache` as default `.po` directories (matched case-insensitively), along with every parent directory recorded in `bridge-state.json` (`poDirs`) after a `.po` write.
+- The bridge treats `/Apps/Books/.Moon+/Cache` and `/.Moon+/Cache` as default `.po` directories (matched case-insensitively), along with every parent directory recorded per user in `bridge.db` (`po_dirs` table) after a `.po` write.
 - Any ancestor path leading to a `.po` directory (including `/`) is exposed as a virtual directory for `PROPFIND` traversal.
 - `WebDAVServer` is configured with `maxRequestDepth: 1`.
 
 ### `PROPFIND` (Directory Listing & Properties)
 
 1. When listing a `.po` directory, `BridgeFileSystem` merges:
-   - Existing entries on disk under `DATA_DIR/files/<dir>`,
+   - Existing entries on disk under `DATA_DIR/files/<user_id>/<dir>`,
    - Virtual child directory names along paths to known `.po` directories, and
    - Virtual `.po` filenames derived from `CrossPointClient.listAllProgress()`.
 2. `listAllProgress()` paginates `GET /api/v1/progress?limit=500`, following `next` cursors until `next` is `null` or a previously seen cursor repeats. Concurrent calls share a single in-flight promise, and results are cached in memory for `PROGRESS_CACHE_TTL_MS` ms (when `> 0`).
 3. Virtual `.po` filenames for each `CrossPointProgressItem` are generated in priority order:
-   1. Previously recorded `poFilename` in `bridge-state.json` for `item.document`.
+   1. Previously recorded `po_filename` in `bridge.db` (`books` table) for `(user_id, item.document)`.
    2. `path.posix.basename(item.filename)` (appending `.po` unless it already ends with `.po`).
    3. Sanitized `<title> - <author>.epub.po` (or `<title>.epub.po` when `author` is absent), stripping `[\\/:*?"<>|']` and collapsing whitespace.
    4. Fallback `<item.document>.epub.po`.
@@ -198,7 +198,7 @@ The server listens over plain HTTP (`http://`). Deployments reachable outside a 
    ^(\d+)\*(\d+)@(\d+)#(\d+):([\d.]+)%
    ```
    If `PO_RE` does not match or the percentage is not finite, the write MUST fail with HTTP `403` (`webdav.Errors.IllegalArguments`) without calling CrossPoint Sync.
-3. The parent directory is recorded in `poDirs` and created under `DATA_DIR/files`.
+3. The parent directory is recorded in `po_dirs` for `user_id` and created under `DATA_DIR/files/<user_id>`.
 4. The bridge resolves an existing CrossPoint `document` ID (via `resolveDocumentForPo`) or computes `md5(<book filename without .po>)` if the book is unseen.
 5. It calls `PUT /syncs/progress` (KOSync-compatible endpoint) with:
    ```json
@@ -216,13 +216,13 @@ The server listens over plain HTTP (`http://`). Deployments reachable outside a 
    }
    ```
    (`metadata.authors` is omitted when no author segment is parsed from the filename.)
-6. On success, `CrossPointClient.putProgress()` invalidates the cached `listAllProgress()` response, and `BridgeStore.recordBook()` persists the `BookRecord` in `bridge-state.json`.
+6. On success, `CrossPointClient.putProgress()` invalidates the cached `listAllProgress()` response, and `BridgeStore.recordBook()` atomically upserts the `BookRecord` and parent `po_dirs` row in `bridge.db`.
 
 ### Non-`.po` Resources & `DELETE`
 
-- Non-`.po` files (e.g., `.an` annotation files) and directories created via `MKCOL` or `PUT` are stored directly under `DATA_DIR/files` without contacting CrossPoint Sync.
-- `DELETE` on a `.po` path deletes matching entries from `bridge-state.json` and clears in-memory resource metadata; it MUST NOT send a delete request to CrossPoint Sync.
-- `DELETE` on a virtual-only directory (not backed by `DATA_DIR/files`) returns `InvalidOperation`.
+- Non-`.po` files (e.g., `.an` annotation files) and directories created via `MKCOL` or `PUT` are stored directly under `DATA_DIR/files/<user_id>` without contacting CrossPoint Sync.
+- `DELETE` on a `.po` path deletes matching entries for the user from `bridge.db` and clears in-memory resource metadata; it MUST NOT send a delete request to CrossPoint Sync.
+- `DELETE` on a virtual-only directory (not backed by `DATA_DIR/files/<user_id>`) returns `InvalidOperation`.
 
 ---
 
@@ -241,13 +241,13 @@ Given a `.po` basename (e.g., `Foundryside - Robert Jackson Bennett.epub.po`):
 
 ### Document ID Resolution Precedence
 
-`BridgeStore.resolveDocumentForPo(poBasename, items)` evaluates candidates in strict order:
+`BridgeStore.resolveDocumentForPo(userId, poBasename, items)` evaluates candidates in strict order:
 
-1. **Recorded `.po` filename:** Case-insensitive exact match against `BookRecord.poFilename` in `bridge-state.json`.
+1. **Recorded `.po` filename:** Case-insensitive exact match against `books.po_filename` in `bridge.db` for `user_id`.
 2. **CrossPoint `filename`:** Case-insensitive exact match against `path.posix.basename(item.filename)` (with `.po` appended if absent).
 3. **Synthetic `<document>` filename:** Lowercased `.po` basename starts with `<item.document>.`.
 4. **CrossPoint `titleKey`:** Non-empty `parsedPo.titleKey` matches `titleKey(item.title)` or `parsePoFilename(item.filename).titleKey`.
-5. **Local `titleKey`:** Non-empty `parsedPo.titleKey` matches `BookRecord.titleKey` in `bridge-state.json`.
+5. **Local `titleKey`:** Non-empty `parsedPo.titleKey` matches `books.title_key` in `bridge.db` for `user_id`.
 
 If steps 1–5 return `null`:
 - **`GET` / `HEAD` / `PROPFIND`:** The `.po` file does not exist (`404 Not Found`).
@@ -289,35 +289,52 @@ where `<id>` uses `moonId` if strictly numeric (`/^\d+$/`) or `'0'` otherwise, a
 
 `BridgeStore` manages two paths inside `DATA_DIR`:
 
-- `DATA_DIR/files/`: Backing directory for non-`.po` files and created directory trees.
-- `DATA_DIR/bridge-state.json`: JSON state file persisted atomically by writing to `bridge-state.json.<pid>.<timestamp>.tmp` and renaming over `bridge-state.json`.
+- `DATA_DIR/files/<user_id>/`: Per-user backing directory for non-`.po` files and created directory trees.
+- `DATA_DIR/bridge.db`: SQLite database managed via Node.js's built-in `node:sqlite` (`DatabaseSync`) with `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, and schema version `PRAGMA user_version = 1`.
 
-### `bridge-state.json` Schema
+### SQLite Schema (`bridge.db`)
 
-```json
-{
-  "books": {
-    "<document>": {
-      "document": "<document>",
-      "poFilename": "Foundryside - Robert Jackson Bennett.epub.po",
-      "moonId": "1700000000000",
-      "titleKey": "foundryside",
-      "lastPath": "/Apps/Books/.Moon+/Cache/Foundryside - Robert Jackson Bennett.epub.po",
-      "updatedAt": 1785000000
-    }
-  },
-  "poDirs": [
-    "/Apps/Books/.Moon+/Cache"
-  ]
-}
+```sql
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  crosspoint_username TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS books (
+  user_id INTEGER NOT NULL,
+  document TEXT NOT NULL,
+  po_filename TEXT NOT NULL COLLATE NOCASE,
+  moon_id TEXT NOT NULL,
+  title_key TEXT NOT NULL,
+  last_path TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, document),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS po_dirs (
+  user_id INTEGER NOT NULL,
+  dir_path TEXT NOT NULL COLLATE NOCASE,
+  PRIMARY KEY (user_id, dir_path),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
 ```
+
+### Legacy Migration
+
+On startup, `store.migrateLegacyState(defaultUser.id)` performs a one-time migration when legacy state is present:
+1. If `bridge.db` was newly initialized (`user_version` was `0`), any pre-existing entries in `DATA_DIR/files/` (other than `<user_id>`) are moved into `DATA_DIR/files/<user_id>/`.
+2. If `DATA_DIR/bridge-state.json` exists, its `books` and `poDirs` entries are imported into `bridge.db` under `defaultUser.id` in a transaction, and `bridge-state.json` is renamed to `bridge-state.json.migrated`.
 
 ---
 
 ## 9. Error Handling & Lifecycle
 
 - **Startup:** Configuration errors (missing required variables, invalid integers, out-of-range `PORT` or `PROGRESS_CACHE_TTL_MS`) log to `stderr` and terminate the process with exit code `1`.
-- **Shutdown:** Receiving `SIGINT` or `SIGTERM` invokes `webdavHandle.stop()` and exits with code `0`.
+- **Shutdown:** Receiving `SIGINT` or `SIGTERM` invokes `webdavHandle.stop()`, closes the SQLite database via `store.close()`, and exits with code `0`.
 - **Upstream API Errors:** Non-2xx HTTP responses from CrossPoint Sync raise `CrossPointApiError` containing HTTP `status`, request `url`, and response `body`, which propagates to the WebDAV response handler.
 - **Request Logging:** Each completed WebDAV request is logged via `console.log` in the format:
   ```text

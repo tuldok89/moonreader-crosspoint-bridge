@@ -231,8 +231,15 @@ async function setupHarness(options: SetupHarnessOptions = {}) {
 
   const fsErrorLogger = options.nodeEnv === 'development' ? options.onError : undefined;
   const store = new BridgeStore(dataDir);
+  const defaultUser = store.ensureUser({
+    username: config.webdavUsername,
+    crosspointUsername: config.crosspointUsername,
+  });
   const crosspoint = CrossPointClient.fromConfig(config);
-  const fileSystem = new BridgeFileSystem(store, crosspoint, { onError: fsErrorLogger });
+  const fileSystem = new BridgeFileSystem(store, crosspoint, {
+    defaultUserId: defaultUser.id,
+    onError: fsErrorLogger,
+  });
   const webdavHandle: BridgeServerHandle = createBridgeWebDAVServer({
     config,
     fileSystem,
@@ -243,11 +250,18 @@ async function setupHarness(options: SetupHarnessOptions = {}) {
 
   cleanups.push(async () => {
     await webdavHandle.stop();
+    store.close();
     await mockCp.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  return { dataDir, mockCp, davUrl, auth: basicAuth('dav-user', 'dav-pass') };
+  return {
+    dataDir,
+    defaultUserId: defaultUser.id,
+    mockCp,
+    davUrl,
+    auth: basicAuth('dav-user', 'dav-pass'),
+  };
 }
 
 describe('MoonReader <-> CrossPoint WebDAV bridge', () => {
@@ -368,8 +382,8 @@ describe('MoonReader <-> CrossPoint WebDAV bridge', () => {
     assert.equal(mockCp.puts.length, 1);
   });
 
-  it('stores non-bridge files locally in DATA_DIR without touching CrossPoint', async () => {
-    const { davUrl, auth, mockCp, dataDir } = await setupHarness();
+  it('stores non-bridge files locally in DATA_DIR/files/<userId> without touching CrossPoint', async () => {
+    const { davUrl, auth, mockCp, dataDir, defaultUserId } = await setupHarness();
 
     const putCountBefore = mockCp.puts.length;
     const mkcol = await webdavRequest(davUrl, 'MKCOL', '/Apps/Books/.Moon+/Cache/notes', { auth });
@@ -384,7 +398,17 @@ describe('MoonReader <-> CrossPoint WebDAV bridge', () => {
     assert.equal(putAn.status, 201);
     assert.equal(mockCp.puts.length, putCountBefore);
 
-    const diskPath = path.join(dataDir, 'files', 'Apps', 'Books', '.Moon+', 'Cache', 'notes', 'Foundryside.epub.an');
+    const diskPath = path.join(
+      dataDir,
+      'files',
+      String(defaultUserId),
+      'Apps',
+      'Books',
+      '.Moon+',
+      'Cache',
+      'notes',
+      'Foundryside.epub.an'
+    );
     assert.equal(fs.readFileSync(diskPath, 'utf8'), 'highlight-data-123');
 
     const getAn = await webdavRequest(
@@ -483,5 +507,99 @@ describe('MoonReader <-> CrossPoint WebDAV bridge', () => {
     });
     assert.equal(badPut.status, 403);
     assert.equal(logged.length, 0);
+  });
+
+  it('persists book records and custom po_dirs across store and server restarts', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-cp-restart-'));
+    const mockCp = new MockCrossPointServer('cp-user', 'cp-pass');
+    const cpUrl = await mockCp.start();
+
+    const config: Config = {
+      webdavUsername: 'dav-user',
+      webdavPassword: 'dav-pass',
+      crosspointUsername: 'cp-user',
+      crosspointPassword: 'cp-pass',
+      crosspointUrl: cpUrl,
+      crosspointDevice: 'MoonReader+',
+      crosspointDeviceId: 'moonreader-crosspoint-bridge',
+      port: 0,
+      host: '127.0.0.1',
+      dataDir,
+      progressCacheTtlMs: 5000,
+      nodeEnv: 'test',
+    };
+
+    let store1: BridgeStore | undefined;
+    let webdav1: BridgeServerHandle | undefined;
+    let store2: BridgeStore | undefined;
+    let webdav2: BridgeServerHandle | undefined;
+
+    cleanups.push(async () => {
+      if (webdav2) await webdav2.stop();
+      store2?.close();
+      if (webdav1) await webdav1.stop();
+      store1?.close();
+      await mockCp.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const auth = basicAuth('dav-user', 'dav-pass');
+
+    store1 = new BridgeStore(dataDir);
+    const user1 = store1.ensureUser({
+      username: config.webdavUsername,
+      crosspointUsername: config.crosspointUsername,
+    });
+    webdav1 = createBridgeWebDAVServer({
+      config,
+      fileSystem: new BridgeFileSystem(store1, CrossPointClient.fromConfig(config), {
+        defaultUserId: user1.id,
+      }),
+    });
+    const { port: port1 } = await webdav1.start();
+
+    const putRes = await webdavRequest(
+      `http://127.0.0.1:${port1}`,
+      'PUT',
+      '/Custom/RestartDir/Dune%20-%20Frank%20Herbert.epub.po',
+      { auth, body: '987654321*3@0#120:42.0%' }
+    );
+    assert.ok(putRes.status === 200 || putRes.status === 201);
+
+    await webdav1.stop();
+    webdav1 = undefined;
+    store1.close();
+    store1 = undefined;
+
+    store2 = new BridgeStore(dataDir);
+    const user2 = store2.ensureUser({
+      username: config.webdavUsername,
+      crosspointUsername: config.crosspointUsername,
+    });
+    assert.equal(user2.id, user1.id);
+    webdav2 = createBridgeWebDAVServer({
+      config,
+      fileSystem: new BridgeFileSystem(store2, CrossPointClient.fromConfig(config), {
+        defaultUserId: user2.id,
+      }),
+    });
+    const { port: port2 } = await webdav2.start();
+    const davUrl2 = `http://127.0.0.1:${port2}`;
+
+    const propfind = await webdavRequest(davUrl2, 'PROPFIND', '/Custom/RestartDir', {
+      auth,
+      headers: { Depth: '1' },
+    });
+    assert.equal(propfind.status, 207);
+    assert.ok(propfind.body.includes('Dune%20-%20Frank%20Herbert.epub.po'));
+
+    const getRes = await webdavRequest(
+      davUrl2,
+      'GET',
+      '/Custom/RestartDir/Dune%20-%20Frank%20Herbert.epub.po',
+      { auth }
+    );
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.body, '987654321*3@0#120:42.0%');
   });
 });
